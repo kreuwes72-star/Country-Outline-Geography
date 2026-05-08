@@ -1,0 +1,517 @@
+import React, { useState, useEffect, useMemo, useCallback } from 'react';
+import { 
+  Globe, 
+  Search, 
+  Navigation, 
+  ChevronRight, 
+  Maximize2, 
+  Minimize2, 
+  Map as MapIcon,
+  Layers,
+  Trophy,
+  User,
+  TrendingUp
+} from 'lucide-react';
+import { initializeApp } from 'firebase/app';
+import { 
+  getFirestore, 
+  collection, 
+  doc, 
+  setDoc, 
+  getDoc, 
+  onSnapshot, 
+  updateDoc, 
+  increment,
+  query,
+  limit
+} from 'firebase/firestore';
+import { 
+  getAuth, 
+  signInAnonymously, 
+  signInWithCustomToken, 
+  onAuthStateChanged 
+} from 'firebase/auth';
+
+// Firebase Configuration
+const firebaseConfig = JSON.parse(__firebase_config);
+const app = initializeApp(firebaseConfig);
+const auth = getAuth(app);
+const db = getFirestore(app);
+const appId = typeof __app_id !== 'undefined' ? __app_id : 'geoquest-pro-v3';
+
+const COUNTRIES_DATA_URL = "https://raw.githubusercontent.com/datasets/geo-countries/master/data/countries.geojson";
+
+const COUNTRY_ALIASES = {
+  "USA": "United States of America",
+  "US": "United States of America",
+  "UK": "United Kingdom",
+  "UAE": "United Arab Emirates",
+  "DRC": "Democratic Republic of the Congo",
+  "CAR": "Central African Republic",
+  "ROC": "Republic of the Congo",
+  "NZ": "New Zealand",
+  "PRC": "China",
+  "RU": "Russia"
+};
+
+const getDistance = (lat1, lon1, lat2, lon2) => {
+  const R = 6371;
+  const dLat = (lat2 - lat1) * Math.PI / 180;
+  const dLon = (lon2 - lon1) * Math.PI / 180;
+  const a = Math.sin(dLat / 2) * Math.sin(dLat / 2) +
+            Math.cos(lat1 * Math.PI / 180) * Math.cos(lat2 * Math.PI / 180) * Math.sin(dLon / 2) * Math.sin(dLon / 2);
+  const c = 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
+  return Math.round(R * c);
+};
+
+const getBearing = (lat1, lon1, lat2, lon2) => {
+  const y = Math.sin((lon2 - lon1) * Math.PI / 180) * Math.cos(lat2 * Math.PI / 180);
+  const x = Math.cos(lat1 * Math.PI / 180) * Math.sin(lat2 * Math.PI / 180) -
+            Math.sin(lat1 * Math.PI / 180) * Math.cos(lat2 * Math.PI / 180) * Math.cos((lon2 - lon1) * Math.PI / 180);
+  const brng = (Math.atan2(y, x) * 180 / Math.PI + 360) % 360;
+  if (brng >= 337.5 || brng < 22.5) return '⬆️';
+  if (brng >= 22.5 && brng < 67.5) return '↗️';
+  if (brng >= 67.5 && brng < 112.5) return '➡️';
+  if (brng >= 112.5 && brng < 157.5) return '↘️';
+  if (brng >= 157.5 && brng < 202.5) return '⬇️';
+  if (brng >= 202.5 && brng < 247.5) return '↙️';
+  if (brng >= 247.5 && brng < 292.5) return '⬅️';
+  return '↖️';
+};
+
+export default function App() {
+  // Game State
+  const [user, setUser] = useState(null);
+  const [geoData, setGeoData] = useState(null);
+  const [countries, setCountries] = useState([]);
+  const [targetCountry, setTargetCountry] = useState(null);
+  const [guesses, setGuesses] = useState([]);
+  const [searchTerm, setSearchTerm] = useState('');
+  const [gameState, setGameState] = useState('loading'); 
+  const [mode, setMode] = useState('daily'); 
+  const [zoom, setZoom] = useState(1);
+  const [pan, setPan] = useState({ x: 0, y: 0 });
+  
+  // Stats & Leaderboard
+  const [stats, setStats] = useState({ wins: 0, streak: 0, totalGames: 0 });
+  const [leaderboard, setLeaderboard] = useState([]);
+  const [showStats, setShowStats] = useState(false);
+
+  // Authentication Logic
+  useEffect(() => {
+    const initAuth = async () => {
+      try {
+        if (typeof __initial_auth_token !== 'undefined' && __initial_auth_token) {
+          await signInWithCustomToken(auth, __initial_auth_token);
+        } else {
+          await signInAnonymously(auth);
+        }
+      } catch (e) {
+        console.error("Auth failed", e);
+      }
+    };
+    initAuth();
+    return onAuthStateChanged(auth, setUser);
+  }, []);
+
+  // Fetch User Stats
+  useEffect(() => {
+    if (!user) return;
+    const statsDoc = doc(db, 'artifacts', appId, 'users', user.uid, 'profile', 'stats');
+    
+    const unsubscribe = onSnapshot(statsDoc, (snapshot) => {
+      if (snapshot.exists()) {
+        setStats(snapshot.data());
+      } else {
+        setDoc(statsDoc, { wins: 0, streak: 0, totalGames: 0 });
+      }
+    }, (err) => console.error("Stats fetch error", err));
+
+    return () => unsubscribe();
+  }, [user]);
+
+  // Fetch Global Leaderboard (Public Data)
+  useEffect(() => {
+    if (!user) return;
+    const scoresCol = collection(db, 'artifacts', appId, 'public', 'data', 'leaderboard');
+    
+    // Simple query (No complex filtering/ordering to avoid index requirements)
+    const unsubscribe = onSnapshot(scoresCol, (snapshot) => {
+      const data = snapshot.docs.map(d => ({ id: d.id, ...d.data() }));
+      // Sort in memory (Rule 2)
+      const sorted = data.sort((a, b) => b.wins - a.wins).slice(0, 5);
+      setLeaderboard(sorted);
+    }, (err) => console.error("Leaderboard error", err));
+
+    return () => unsubscribe();
+  }, [user]);
+
+  const project = useCallback(([lon, lat]) => {
+    const x = (lon + 180) * (800 / 360);
+    const latRad = lat * Math.PI / 180;
+    const y = 200 - (800 * Math.log(Math.tan((Math.PI / 4) + (latRad / 2))) / (2 * Math.PI));
+    return { x, y };
+  }, []);
+
+  const getPathData = useCallback((f) => {
+    if (!f || !f.geometry) return "";
+    const polys = f.geometry.type === "Polygon" ? [f.geometry.coordinates] : f.geometry.coordinates;
+    return polys.map(poly => {
+      const ring = poly[0];
+      return `M ${ring.map(p => {
+        const pt = project(p);
+        return `${pt.x.toFixed(2)},${pt.y.toFixed(2)}`;
+      }).join(" L ")} Z`;
+    }).join(" ");
+  }, [project]);
+
+  const initGame = useCallback((list, gameMode) => {
+    if (!list || list.length === 0) return;
+    
+    let target;
+    if (gameMode === 'daily') {
+      const today = new Date().toISOString().slice(0, 10);
+      const seed = today.split('-').reduce((a, b) => a + parseInt(b, 10), 0);
+      target = list[seed % list.length];
+    } else {
+      let newTarget;
+      do {
+        newTarget = list[Math.floor(Math.random() * list.length)];
+      } while (targetCountry && newTarget.id === targetCountry.id);
+      target = newTarget;
+    }
+    
+    setTargetCountry(target);
+    setGuesses([]);
+    setGameState('playing');
+    setSearchTerm('');
+    setZoom(1);
+    setPan({ x: 0, y: 0 });
+  }, [targetCountry]);
+
+  useEffect(() => {
+    const fetchData = async () => {
+      try {
+        const response = await fetch(COUNTRIES_DATA_URL);
+        const data = await response.json();
+        setGeoData(data);
+        const list = data.features.map(f => {
+          let lat = 0, lon = 0, count = 0;
+          const processCoords = (coords) => coords.forEach(c => { lon += c[0]; lat += c[1]; count++; });
+          if (f.geometry.type === 'Polygon') processCoords(f.geometry.coordinates[0]);
+          else if (f.geometry.type === 'MultiPolygon') f.geometry.coordinates.forEach(poly => processCoords(poly[0]));
+          
+          return {
+            id: f.properties.ISO_A3 || f.properties.ADMIN || f.properties.name || Math.random().toString(),
+            name: f.properties.ADMIN || f.properties.name || f.properties.NAME || "Unknown",
+            centroid: [lat / count, lon / count],
+            path: getPathData(f),
+            bbox: (() => {
+              let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
+              const process = (coords) => coords.forEach(([x, y]) => {
+                minX = Math.min(minX, x); maxX = Math.max(maxX, x);
+                minY = Math.min(minY, y); maxY = Math.max(maxY, y);
+              });
+              if (f.geometry.type === 'Polygon') process(f.geometry.coordinates[0]);
+              else if (f.geometry.type === 'MultiPolygon') f.geometry.coordinates.forEach(p => process(p[0]));
+              return { minX, maxX, minY, maxY };
+            })()
+          };
+        }).filter(c => c.name !== "Unknown" && c.name !== "Antarctica")
+           .sort((a, b) => a.name.localeCompare(b.name));
+        
+        setCountries(list);
+        const today = new Date().toISOString().slice(0, 10);
+        const seed = today.split('-').reduce((a, b) => a + parseInt(b, 10), 0);
+        setTargetCountry(list[seed % list.length]);
+        setGameState('playing');
+      } catch (err) {
+        setGameState('error');
+      }
+    };
+    fetchData();
+  }, [getPathData]);
+
+  const updateStats = async (won) => {
+    if (!user) return;
+    const statsDoc = doc(db, 'artifacts', appId, 'users', user.uid, 'profile', 'stats');
+    const leaderboardDoc = doc(db, 'artifacts', appId, 'public', 'data', 'leaderboard', user.uid);
+    
+    const updates = {
+      totalGames: increment(1),
+      wins: won ? increment(1) : stats.wins,
+      streak: won ? increment(1) : 0
+    };
+    
+    await updateDoc(statsDoc, updates);
+    if (won) {
+        await setDoc(leaderboardDoc, { 
+            name: `Player ${user.uid.slice(0, 5)}`, 
+            wins: (stats.wins || 0) + 1 
+        }, { merge: true });
+    }
+  };
+
+  const handleGuess = (country) => {
+    if (gameState !== 'playing' || guesses.some(g => g.id === country.id)) return;
+    const dist = getDistance(country.centroid[0], country.centroid[1], targetCountry.centroid[0], targetCountry.centroid[1]);
+    const bearing = getBearing(country.centroid[0], country.centroid[1], targetCountry.centroid[0], targetCountry.centroid[1]);
+    const percent = Math.max(0, 100 - Math.round((dist / 15000) * 100));
+    const newGuess = { ...country, dist, bearing, percent };
+    const newGuesses = [newGuess, ...guesses];
+    setGuesses(newGuesses);
+    setSearchTerm('');
+
+    if (country.id === targetCountry.id) {
+        setGameState('won');
+        updateStats(true);
+    } else if (newGuesses.length >= 6) {
+        setGameState('lost');
+        updateStats(false);
+    }
+  };
+
+  const filteredCountries = useMemo(() => {
+    const term = searchTerm.toLowerCase().trim();
+    if (!term) return [];
+    const aliasTarget = COUNTRY_ALIASES[term.toUpperCase()];
+    return countries.filter(c => {
+      const nameMatch = c.name.toLowerCase().includes(term);
+      const aliasMatch = aliasTarget && c.name === aliasTarget;
+      return (nameMatch || aliasMatch) && !guesses.some(g => g.id === c.id);
+    }).slice(0, 6);
+  }, [searchTerm, countries, guesses]);
+
+  const renderSilhouette = () => {
+    if (!targetCountry) return null;
+    const pMin = project([targetCountry.bbox.minX, targetCountry.bbox.maxY]);
+    const pMax = project([targetCountry.bbox.maxX, targetCountry.bbox.minY]);
+    const width = Math.max(pMax.x - pMin.x, 1);
+    const height = Math.max(pMax.y - pMin.y, 1);
+    const centerX = (pMin.x + pMax.x) / 2;
+    const centerY = (pMin.y + pMax.y) / 2;
+    const scale = Math.min(600 / width, 300 / height) * 0.7;
+
+    return (
+      <svg viewBox="0 0 800 400" className="w-full h-full">
+        <rect width="800" height="400" fill="#0f172a" />
+        <g style={{ transform: `translate(${400 - centerX * scale}px, ${200 - centerY * scale}px) scale(${scale})` }}>
+            <path 
+                d={targetCountry.path} 
+                fill="#3b82f6" 
+                stroke="#60a5fa" 
+                strokeWidth={1.5/scale}
+                className={gameState === 'playing' ? "animate-pulse" : ""}
+                style={{ filter: 'drop-shadow(0 0 5px rgba(59,130,246,0.5))' }}
+            />
+        </g>
+      </svg>
+    );
+  };
+
+  const renderWorldReveal = () => {
+    if (!geoData || !targetCountry) return null;
+    return (
+      <svg viewBox="0 0 800 400" className="w-full h-full transition-opacity duration-1000">
+        <rect width="800" height="400" fill="#0f172a" />
+        <g style={{ transform: `scale(${zoom}) translate(${pan.x}px, ${pan.y}px)`, transformOrigin: 'center' }}>
+            {countries.map((c) => (
+                <path 
+                    key={c.id} 
+                    d={c.path} 
+                    fill={c.id === targetCountry.id ? "#22c55e" : guesses.some(g => g.id === c.id) ? "#ef4444" : "#1e293b"} 
+                    stroke="#334155" 
+                    strokeWidth="0.2" 
+                />
+            ))}
+        </g>
+      </svg>
+    );
+  };
+
+  if (gameState === 'loading') return (
+    <div className="min-h-screen bg-slate-950 flex flex-col items-center justify-center text-white">
+      <Globe className="w-12 h-12 animate-spin text-blue-500 mb-4" />
+      <p className="animate-pulse tracking-widest text-xs font-bold text-slate-500 uppercase">Generating World...</p>
+    </div>
+  );
+
+  return (
+    <div className="min-h-screen bg-slate-950 text-slate-100 flex flex-col font-sans">
+      <header className="h-16 border-b border-slate-800 flex items-center justify-between px-6 bg-slate-900/50 backdrop-blur-md sticky top-0 z-50">
+        <div className="flex items-center gap-2">
+          <div className="bg-blue-600 p-1.5 rounded-lg"><Globe className="w-5 h-5 text-white" /></div>
+          <h1 className="text-xl font-bold tracking-tight">GEOQUEST</h1>
+        </div>
+        <div className="flex items-center gap-3">
+            <div className="hidden sm:flex gap-2 mr-2">
+                <button onClick={() => { setMode('daily'); initGame(countries, 'daily'); }} className={`px-4 py-1.5 rounded-full text-[10px] font-bold transition-all ${mode === 'daily' ? 'bg-blue-600 text-white shadow-lg shadow-blue-900/20' : 'bg-slate-800 text-slate-400 hover:text-slate-200'}`}>DAILY</button>
+                <button onClick={() => { setMode('unlimited'); initGame(countries, 'unlimited'); }} className={`px-4 py-1.5 rounded-full text-[10px] font-bold transition-all ${mode === 'unlimited' ? 'bg-blue-600 text-white shadow-lg shadow-blue-900/20' : 'bg-slate-800 text-slate-400 hover:text-slate-200'}`}>FREEPLAY</button>
+            </div>
+            <button 
+                onClick={() => setShowStats(!showStats)}
+                className="p-2 bg-slate-800 rounded-lg hover:bg-slate-700 transition-colors relative"
+            >
+                <Trophy className="w-5 h-5 text-yellow-500" />
+            </button>
+        </div>
+      </header>
+
+      <main className="flex-1 flex flex-col md:flex-row max-w-7xl mx-auto w-full p-4 gap-6 relative">
+        {/* Stats Overlay */}
+        {showStats && (
+            <div className="absolute inset-x-4 top-4 bottom-4 bg-slate-950/95 z-40 rounded-3xl border border-slate-800 p-8 backdrop-blur-xl animate-in fade-in zoom-in-95">
+                <div className="flex justify-between items-start mb-8">
+                    <h2 className="text-3xl font-black tracking-tight text-white flex items-center gap-3">
+                        <Trophy className="w-8 h-8 text-yellow-500" /> GLOBAL STANDINGS
+                    </h2>
+                    <button onClick={() => setShowStats(false)} className="bg-slate-800 p-2 rounded-xl hover:bg-slate-700">Close</button>
+                </div>
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-8">
+                    <div className="space-y-4">
+                        <h3 className="text-xs font-black text-slate-500 uppercase tracking-widest flex items-center gap-2"><User className="w-4 h-4"/> Your Progress</h3>
+                        <div className="grid grid-cols-3 gap-4">
+                            <div className="bg-slate-900 p-4 rounded-2xl border border-slate-800">
+                                <div className="text-slate-500 text-[10px] uppercase font-bold mb-1">Wins</div>
+                                <div className="text-2xl font-black text-white">{stats.wins}</div>
+                            </div>
+                            <div className="bg-slate-900 p-4 rounded-2xl border border-slate-800">
+                                <div className="text-slate-500 text-[10px] uppercase font-bold mb-1">Streak</div>
+                                <div className="text-2xl font-black text-blue-500">{stats.streak}</div>
+                            </div>
+                            <div className="bg-slate-900 p-4 rounded-2xl border border-slate-800">
+                                <div className="text-slate-500 text-[10px] uppercase font-bold mb-1">Games</div>
+                                <div className="text-2xl font-black text-slate-300">{stats.totalGames}</div>
+                            </div>
+                        </div>
+                    </div>
+                    <div className="space-y-4">
+                        <h3 className="text-xs font-black text-slate-500 uppercase tracking-widest flex items-center gap-2"><TrendingUp className="w-4 h-4"/> Global Top 5</h3>
+                        <div className="space-y-2">
+                            {leaderboard.map((entry, idx) => (
+                                <div key={entry.id} className="flex justify-between items-center p-4 bg-slate-900 rounded-2xl border border-slate-800">
+                                    <div className="flex items-center gap-3">
+                                        <span className="text-slate-600 font-black">#{idx + 1}</span>
+                                        <span className={`font-bold ${entry.id === user?.uid ? 'text-blue-400' : 'text-white'}`}>
+                                            {entry.name} {entry.id === user?.uid && "(You)"}
+                                        </span>
+                                    </div>
+                                    <div className="font-black text-yellow-500">{entry.wins} WINS</div>
+                                </div>
+                            ))}
+                        </div>
+                    </div>
+                </div>
+            </div>
+        )}
+
+        <div className="flex-1 flex flex-col gap-4">
+          <div className="relative aspect-video bg-slate-900 rounded-3xl border border-slate-800 overflow-hidden shadow-2xl group ring-1 ring-white/5">
+            <div className="absolute inset-0">
+                {gameState === 'playing' ? renderSilhouette() : renderWorldReveal()}
+            </div>
+            
+            {gameState !== 'playing' && (
+                <div className="absolute top-4 right-4 flex flex-col gap-2">
+                    <button onClick={() => setZoom(z => Math.min(z + 0.5, 8))} className="p-2 bg-slate-800/90 rounded-xl hover:bg-slate-700 border border-slate-700 transition-colors"><Maximize2 className="w-4 h-4"/></button>
+                    <button onClick={() => setZoom(z => Math.max(z - 0.5, 0.2))} className="p-2 bg-slate-800/90 rounded-xl hover:bg-slate-700 border border-slate-700 transition-colors"><Minimize2 className="w-4 h-4"/></button>
+                </div>
+            )}
+
+            <div className="absolute bottom-4 left-4 flex items-center gap-2 bg-slate-900/90 px-3 py-1.5 rounded-full border border-slate-700 text-[10px] font-bold shadow-lg">
+                <Layers className="w-3 h-3 text-blue-500" />
+                {gameState === 'playing' ? 'IDENTIFY THIS SILHOUETTE' : 'GEOGRAPHIC CONTEXT REVEALED'}
+            </div>
+          </div>
+
+          <div className="relative">
+            <div className="relative">
+              <Search className="absolute left-4 top-1/2 -translate-y-1/2 w-5 h-5 text-slate-500" />
+              <input 
+                type="text" 
+                disabled={gameState !== 'playing'} 
+                placeholder="Type name or abbreviation (USA, UK...)" 
+                className="w-full bg-slate-900 border border-slate-800 rounded-2xl py-5 pl-12 pr-4 outline-none focus:border-blue-500 focus:ring-4 focus:ring-blue-500/10 transition-all text-lg font-medium" 
+                value={searchTerm} 
+                onChange={(e) => setSearchTerm(e.target.value)} 
+              />
+              
+              {filteredCountries.length > 0 && (
+                <div className="absolute bottom-full mb-3 w-full bg-slate-900 border border-slate-800 rounded-2xl overflow-hidden z-20 shadow-2xl ring-1 ring-white/5">
+                  {filteredCountries.map(c => (
+                    <button key={c.id} onClick={() => handleGuess(c)} className="w-full text-left px-5 py-4 hover:bg-blue-600/20 flex justify-between items-center group border-b border-slate-800 last:border-0 transition-colors">
+                      <span className="font-semibold text-slate-200">{c.name}</span>
+                      <ChevronRight className="w-4 h-4 text-slate-600 group-hover:text-blue-400 group-hover:translate-x-1 transition-all" />
+                    </button>
+                  ))}
+                </div>
+              )}
+            </div>
+
+            {gameState !== 'playing' && (
+              <div className={`mt-4 p-6 rounded-2xl border flex justify-between items-center animate-in zoom-in-95 duration-500 ${gameState === 'won' ? 'bg-green-500/10 border-green-500/30' : 'bg-red-500/10 border-red-500/30'}`}>
+                <div>
+                  <h3 className={`font-black text-xl tracking-tight ${gameState === 'won' ? 'text-green-400' : 'text-red-400'}`}>
+                    {gameState === 'won' ? 'MAGNIFICENT!' : 'BETTER LUCK NEXT TIME!'}
+                  </h3>
+                  <p className="text-sm text-slate-400">This was <span className="text-white font-bold">{targetCountry?.name}</span></p>
+                </div>
+                <button 
+                  onClick={() => initGame(countries, 'unlimited')} 
+                  className="bg-blue-600 text-white px-8 py-3 rounded-xl font-bold text-sm hover:bg-blue-500 transition-all shadow-xl shadow-blue-900/40 active:scale-95"
+                >
+                  New Country
+                </button>
+              </div>
+            )}
+          </div>
+        </div>
+
+        <div className="w-full md:w-80 flex flex-col gap-4">
+            <div className="bg-slate-900/50 border border-slate-800 rounded-3xl p-6 shadow-xl flex-1">
+                <h2 className="font-bold flex items-center gap-2 border-b border-slate-800 pb-4 mb-4 text-slate-300">
+                  <Navigation className="w-4 h-4 text-blue-500" /> Guesses ({guesses.length}/6)
+                </h2>
+                <div className="space-y-2.5 max-h-[400px] overflow-y-auto pr-1">
+                    {guesses.map((g, i) => (
+                        <div key={i} className="flex items-center gap-3 bg-slate-800/40 p-3.5 rounded-2xl border border-slate-700/30 animate-in slide-in-from-right-4">
+                            <div className="flex-1 min-w-0">
+                                <div className="font-bold text-xs truncate uppercase tracking-widest text-slate-200">{g.name}</div>
+                                <div className="text-[10px] text-slate-500 flex gap-2 font-mono mt-1 font-bold">
+                                  <span className="bg-slate-900/80 px-1.5 py-0.5 rounded">{g.dist}km</span>
+                                  <span className="bg-slate-900/80 px-1.5 py-0.5 rounded">{g.bearing}</span>
+                                </div>
+                            </div>
+                            <div className={`text-[10px] font-black px-2.5 py-1.5 rounded-lg bg-slate-950 border border-slate-800 ${g.percent > 85 ? 'text-green-400' : g.percent > 60 ? 'text-yellow-400' : 'text-blue-400'}`}>
+                              {g.percent}%
+                            </div>
+                        </div>
+                    ))}
+                    {guesses.length === 0 && (
+                      <div className="py-16 text-center text-slate-600 italic text-sm flex flex-col items-center gap-4">
+                        <div className="w-14 h-14 rounded-full border-2 border-dashed border-slate-800 flex items-center justify-center bg-slate-900/30">
+                            <MapIcon className="w-7 h-7 opacity-20" />
+                        </div>
+                        <p className="max-w-[150px]">Try to guess based on the outline!</p>
+                      </div>
+                    )}
+                </div>
+            </div>
+            
+            <div className="bg-slate-900/30 border border-slate-800 p-5 rounded-3xl">
+                <div className="flex justify-between items-center mb-2.5">
+                  <h3 className="text-[10px] font-black text-slate-500 uppercase tracking-[0.2em]">Attempts</h3>
+                  <span className="text-[10px] font-black text-blue-500">{guesses.length} / 6</span>
+                </div>
+                <div className="h-2 w-full bg-slate-800 rounded-full overflow-hidden p-0.5">
+                    <div 
+                        className="h-full rounded-full bg-gradient-to-r from-blue-600 to-blue-400 transition-all duration-700" 
+                        style={{ width: `${(guesses.length / 6) * 100}%` }} 
+                    />
+                </div>
+            </div>
+        </div>
+      </main>
+    </div>
+  );
+}
